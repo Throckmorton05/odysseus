@@ -1383,10 +1383,34 @@ async def stream_execution(options, profile):
                     'reason': 'tools_unavailable',
                 }})
                 awaiting = True
-            while not awaiting and not stop_after_approval and (round_limit is None or state.rounds < round_limit):
+            # Only the per-message round cap may be extended. Keep tool budgets,
+            # approval state, evidence, history and the ordinary policy recheck.
+            pause = options.get('round_pause') if hook is None and d13 is None else None
+            increment = round_limit
+            while not awaiting and not stop_after_approval:
                 if editor_saved and finish_event is not None and finish_event.is_set():
                     finished_editor = True
                     break
+                if round_limit is not None and state.rounds >= round_limit:
+                    exhausted = True
+                    if (pause is None or not increment or options.get('_is_teacher_run')
+                            or (tool_limit is not None and state.tool_calls >= tool_limit)):
+                        break
+                    with pause.checkpoint() as token:
+                        if token is None:
+                            break
+                        yield event({'type': 'round_pause', 'rounds': state.rounds,
+                                     'increment': increment, 'checkpoint': token, 'seconds': pause.timeout})
+                        async for accepted in pause.wait():
+                            if accepted:
+                                exhausted = False
+                                round_limit += increment
+                                break
+                            yield event({'type': 'round_wait'})
+                    yield event({'type': 'round_pause_end', 'resumed': not exhausted})
+                    if exhausted or not pause.current():
+                        break
+                    continue
                 # Advance only between model rounds and only to our own committed
                 # revision. A concurrent user save must never renew edit authority.
                 if next_editor_revision is not None:
@@ -1690,10 +1714,6 @@ async def stream_execution(options, profile):
                     hint = domain_followup(user_text, records)
                     if hint:
                         history.append({'role': 'system', 'content': hint})
-            else:
-                if not awaiting and not stop_after_approval:
-                    finished_editor = editor_saved and finish_event is not None and finish_event.is_set()
-                    exhausted = not finished_editor
     except Exception as exc:
         # Cancellation and GeneratorExit are BaseExceptions: propagate them
         # after owned cleanup, with no fabricated terminal event.

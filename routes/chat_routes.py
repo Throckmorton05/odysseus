@@ -2861,6 +2861,35 @@ def setup_chat_routes(
     # ------------------------------------------------------------------ #
     # POST /api/chat_stream
     # ------------------------------------------------------------------ #
+    @router.post("/api/chat/extend/{session_id}")
+    async def extend_chat(request: Request, session_id: str):
+        from src.agent_runtime.round_pause import extend
+        from src.agent_runtime.authority import require_user_approval_request
+        require_user_approval_request(request)
+        require_api_token_scope(request, "chat")
+        _verify_session_owner(request, session_id)
+        if is_delegated_credential(request):
+            raise HTTPException(403, "Interactive continuation required")
+        run = agent_runs.get_active_run(session_id)
+        if run is None:
+            raise HTTPException(409, "This run is no longer active")
+        _verify_run_owner(request, run)
+        form = await request.form()
+        raw = form.get("workspace", "")
+        if not isinstance(raw, str):
+            raise HTTPException(400, "Invalid workspace")
+        workspace, rejected = _resolve_request_workspace(request, raw)
+        if not workspace and not rejected and not raw:
+            workspace, rejected = _resolve_persisted_session_workspace(
+                request, session_manager.get_session(session_id))
+        if rejected or not extend(
+            request.headers.get("X-Odysseus-Checkpoint", ""),
+            run_id=request.headers.get("X-Odysseus-Run-Id", ""),
+            owner=effective_user(request), session=session_id, workspace=workspace,
+        ):
+            raise HTTPException(409, "Checkpoint expired or run context changed")
+        return {"accepted": True}
+
     @router.post("/api/chat_stream")
     async def chat_stream(request: Request) -> StreamingResponse:
         require_api_token_scope(request, "chat")
@@ -2880,6 +2909,7 @@ def setup_chat_routes(
 
         _set_user_time_from_request(request)
 
+        _detached_run = None
         form_data = await request.form()
         # dev's length cap runs before any dispatch, including the D13 cohort
         # and the native HTTP runtime, so no path sees an unbounded message.
@@ -5318,6 +5348,20 @@ def setup_chat_routes(
                         client_runtime_context,
                     )
 
+                    _pause = None
+                    if (not _delegated_credential and not is_internal_tool_request(request)
+                            and _detached_run is not None and _max_rounds is not None
+                            and not client_runtime_context.get("unattended_mode")
+                            and request.headers.get("X-Odysseus-Round-Pause") == "1"):
+                        from src.agent_runtime.round_pause import RoundPause
+
+                        def _current_run():
+                            run = agent_runs.get_active_run(session)
+                            return run if (run is _detached_run and not run.cancel_requested
+                                           and _stream_session_current()) else None
+
+                        _pause = RoundPause(session, _request_authority, _current_run)
+
                     _agent_stream = _stream_agent_with_execution_bridge(
                         _external_execution_bridge(client_runtime_context),
                         sess.endpoint_url,
@@ -5329,6 +5373,7 @@ def setup_chat_routes(
                         prompt_type=preset_id,
                         max_tool_calls=_tool_budget,
                         max_rounds=_max_rounds,
+                        round_pause=_pause,
                         context_length=_selected_context_length,
                         active_document=active_doc,
                         active_email=active_email_ctx,
@@ -5400,6 +5445,7 @@ def setup_chat_routes(
                                     "doc_stream_open", "doc_stream_delta",
                                     "doc_update", "doc_suggestions", "editor_progress", "ui_control", "email_open",
                                     "rounds_exhausted", "budget_exceeded",
+                                    "round_pause", "round_wait", "round_pause_end",
                                     "loop_breaker_triggered",
                                     "intent_nudge_exhausted",
                                     "ask_user",

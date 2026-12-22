@@ -1203,6 +1203,58 @@ import { invalidateSettings } from './appConfig.js';
       window.dispatchEvent(new CustomEvent('odysseus:chat-busy-change', { detail: { active: !!active } }));
     } catch (_) {}
   }
+  // Round extensions belong to a live run. Never send a synthetic chat turn.
+  function _roundCheckpoint(event, sid, runId) {
+    if (!runId || sessionModule.getCurrentSessionId() !== sid ||
+        _streamRunIds.get(sid) !== runId) return;
+    const box = document.getElementById('chat-history');
+    if (!box) return;
+    const prior = box.querySelector('.rounds-exhausted');
+    if (event.type === 'round_pause_end') {
+      if (prior && prior.dataset.runId === runId) {
+        if (event.resumed) prior.remove();
+        else prior.textContent = 'Step limit reached. The continuation window closed.';
+      }
+      return;
+    }
+    if (prior) prior.remove();
+    const note = document.createElement('div');
+    note.dataset.runId = runId;
+    note.className = 'stopped-indicator rounds-exhausted';
+    const label = document.createElement('span');
+    label.className = 'rounds-exhausted-label';
+    label.textContent = 'Paused after ' + event.rounds + ' steps. Continue within ' +
+      Math.ceil(event.seconds / 60) + ' minutes. ';
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'continue-btn';
+    button.textContent = 'Continue for ' + event.increment + ' more steps';
+    button.addEventListener('click', async () => {
+      if (button.disabled || sessionModule.getCurrentSessionId() !== sid ||
+          _streamRunIds.get(sid) !== runId) return;
+      button.disabled = true;
+      const form = new FormData();
+      form.append('workspace', (Storage.KEYS && Storage.get(Storage.KEYS.WORKSPACE, '')) || '');
+      try {
+        const response = await fetch(API_BASE + '/api/chat/extend/' + encodeURIComponent(sid), {
+          method: 'POST', body: form,
+          headers: { 'X-Odysseus-Run-Id': runId, 'X-Odysseus-Checkpoint': event.checkpoint }
+        });
+        if (response.ok) { note.remove(); return; }
+        label.textContent = response.status === 409
+          ? 'Checkpoint expired or workspace changed. Check the selected workspace. '
+          : 'Continuation declined (' + response.status + '). ';
+      } catch (_) {
+        label.textContent = 'Could not reach Odysseus. Retry if still paused. ';
+      }
+      button.disabled = false;
+    });
+    note.appendChild(label);
+    note.appendChild(button);
+    box.appendChild(note);
+    uiModule.scrollHistory();
+  }
+
   let _pendingContinue = null; // Stores the stopped AI element to merge with new response
   function _createChatSendPerf() {
     const started = (performance && performance.now) ? performance.now() : Date.now();
@@ -3148,7 +3200,7 @@ import { invalidateSettings } from './appConfig.js';
       const res = await fetch(`${API_BASE}/api/chat_stream`, {
         method: 'POST',
         body: fd,
-        headers: { 'X-Tz-Offset': String(_tzOffsetMin), 'X-Tz-Name': _tzName },
+        headers: { 'X-Tz-Offset': String(_tzOffsetMin), 'X-Tz-Name': _tzName, 'X-Odysseus-Round-Pause': '1' },
         signal: abortCtrl.signal
       });
       _sendPerf.mark('chat_stream_headers');
@@ -4819,43 +4871,19 @@ import { invalidateSettings } from './appConfig.js';
                     }
                   }
                 }
+              } else if (json.type === 'round_pause' || json.type === 'round_pause_end') {
+                if (!_isBg) _roundCheckpoint(json, streamSessionId, streamRunId);
+              } else if (json.type === 'round_wait') {
+                continue;
               } else if (json.type === 'rounds_exhausted') {
-                // The agent hit the per-turn step limit while still working.
-                // Offer a Continue button instead of stalling silently.
-                // NOTE: append to the chat-history container (bottom), NOT the
-                // message body — the body innerHTML is re-rendered at stream
-                // finalize, which would wipe a note placed inside it.
-                const _chatBox = document.getElementById('chat-history');
-                if (!_isBg && _chatBox) {
-                  // Drop any prior box so repeated cap-hits each get a fresh
-                  // Continue at the bottom (multiple continues in a row).
-                  const _old = _chatBox.querySelector('.rounds-exhausted');
-                  if (_old) _old.remove();
-                  const note = document.createElement('div');
-                  note.className = 'stopped-indicator rounds-exhausted';
-                  const label = document.createElement('span');
-                  label.className = 'rounds-exhausted-label';
-                  label.textContent = `Reached the ${json.rounds || ''}-step limit — not finished.`;
-                  note.appendChild(label);
-                  const contBtn = document.createElement('button');
-                  contBtn.className = 'continue-btn';
-                  contBtn.title = 'Continue the task';
-                  contBtn.textContent = 'Continue ▸';
-                  const _holder = holder;
-                  contBtn.addEventListener('click', () => {
-                    note.remove();
-                    _hideUserBubble = true;
-                    _pendingContinue = _holder;
-                    const msgInput = uiModule.el('message');
-                    if (msgInput) {
-                      msgInput.value = 'You hit the step limit before finishing — the task is not complete. Continue from exactly where you left off and keep going until it is done. Do NOT repeat work already done.';
-                      const sb = document.querySelector('.send-btn');
-                      if (sb) sb.click();
-                    }
-                  });
-                  note.appendChild(contBtn);
-                  _chatBox.appendChild(note);
-                  try { note.scrollIntoView({ block: 'end', behavior: 'smooth' }); } catch (_) { uiModule.scrollHistory && uiModule.scrollHistory(); }
+                if (!_isBg) {
+                  const box = document.getElementById('chat-history');
+                  if (box && !box.querySelector('.rounds-exhausted')) {
+                    const note = document.createElement('div');
+                    note.className = 'stopped-indicator rounds-exhausted';
+                    note.textContent = 'Run ended without a live checkpoint. Review the last tool results.';
+                    box.appendChild(note);
+                  }
                 }
               } else if (json.type === 'model_actual') {
                 if (!_isBg) {
@@ -6833,6 +6861,10 @@ import { invalidateSettings } from './appConfig.js';
           let json;
           try { json = JSON.parse(payload); } catch (_) { continue; }
           if (eventIsError || ['stable', 'complete', 'error', 'agent_terminal', 'chat_terminal'].includes(json.type)) replayRendering.settle();
+          if (json.type === 'round_pause' || json.type === 'round_pause_end') {
+            _roundCheckpoint(json, sessionId, resumeRunId);
+            continue;
+          }
           if (eventIsError) {
             replayError = createTerminalStreamError(json);
           } else if (json.type === 'final_response') {
